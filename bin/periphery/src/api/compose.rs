@@ -527,26 +527,35 @@ impl Resolve<super::Args> for ComposeUp {
       let command = format!(
         "{docker_compose} -p {project_name} -f {file_args}{env_file_args} config",
       );
-      let Some(config_log) = run_komodo_command_with_sanitization(
+      // Run without sanitization first to get raw output.
+      // We parse service/container names from raw output to avoid
+      // secret redaction corrupting container names (e.g. a secret
+      // value "hello" in container_name becomes "[SECRET]"), which
+      // causes container matching to fail and stack to show as DOWN.
+      // See https://github.com/moghtech/komodo/issues/644
+      let mut config_log = run_komodo_command(
         "Compose Config",
         run_directory.as_path(),
         command,
-        false,
-        &replacers,
       )
-      .await
-      else {
-        // Only reachable if command is empty,
-        // not the case since it is provided above.
-        unreachable!()
-      };
+      .await;
       if !config_log.success {
+        // Sanitize before storing the error log
+        config_log.command = svi::replace_in_string(&config_log.command, &replacers);
+        config_log.stdout = svi::replace_in_string(&config_log.stdout, &replacers);
+        config_log.stderr = svi::replace_in_string(&config_log.stderr, &replacers);
         res.logs.push(config_log);
         return Ok(res);
       }
+      // Parse services from raw (unsanitized) output so container
+      // names containing secret values are preserved correctly.
       let compose =
         serde_yaml_ng::from_str::<ComposeFile>(&config_log.stdout)
           .context("Failed to parse compose contents")?;
+      // Now sanitize for safe storage/display
+      config_log.command = svi::replace_in_string(&config_log.command, &replacers);
+      config_log.stdout = svi::replace_in_string(&config_log.stdout, &replacers);
+      config_log.stderr = svi::replace_in_string(&config_log.stderr, &replacers);
       // Record sanitized compose config output
       res.compose_config = Some(config_log.stdout);
       for (
